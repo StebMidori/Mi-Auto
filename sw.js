@@ -1,5 +1,5 @@
 // Guarda solo los archivos de la app para abrirla sin internet. Nunca guarda datos ni respuestas de Google.
-const V = 'mi-auto-1';
+const V = 'mi-auto-3';
 const A = ['./', 'index.html', 'app.css', 'app.js', 'archivos.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(V).then(c => c.addAll(A.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== V && x.startsWith('mi-auto-')).map(x => caches.delete(x)))).then(() => self.clients.claim())));

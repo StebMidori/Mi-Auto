@@ -1,7 +1,7 @@
 'use strict';
 (() => {
   if (window.top !== window.self) { document.body.textContent = ''; return; }   // no se abre dentro de otra página
-  const VER = '1.0', BLOQUEO = 3 * 60e3, INACTIVO = 10 * 60e3, MAX_PIN = 5;
+  const VER = '1.2', BLOQUEO = 3 * 60e3, INACTIVO = 10 * 60e3, MAX_PIN = 5;
   const $ = q => document.querySelector(q), app = $('#app'), tapa = $('#tapa'), te = new TextEncoder(), td = new TextDecoder();
 
   /* ---------- Utilidades ---------- */
@@ -52,7 +52,9 @@
   let meta = null, raw = null, dk = null, tok = null, S = null, cola = [], F = null, tab = 'panel', filtro = { d: '', h: '', c: '' }, hojaAb = null, reto = null;
   const guarda = async (k, v) => { if (dk) await pon(k, await cif(dk, te.encode(JSON.stringify(v)))); };
   const abre = async k => { const o = await lee(k); return o ? JSON.parse(td.decode(await des(dk, o))) : null; };
-  const guardaTodo = async () => { await guarda('estado', S); await guarda('cola', cola); };
+  let mapa = {};                                                   // fotos ya subidas: evita perder el enlace si se edita durante la subida
+  const real = r => typeof r === 'string' && r.startsWith('tmp:') && !cola.some(o => o.op === 'foto' && 'tmp:' + o.pid === r) ? mapa[r.slice(4)] || '' : r;
+  const guardaTodo = async () => { await guarda('mapa', mapa); await guarda('estado', S); await guarda('cola', cola); };
   const guardaMeta = () => pon('meta', meta);
 
   /* ---------- Conexión con Google ---------- */
@@ -80,27 +82,30 @@
     const g = gen; let bien = false, choque = false; sinc = true; estadoRed = 'Actualizando…'; pintaRed();
     try {
       for (const f of cola.filter(o => o.op === 'foto')) {
-        const r = await api({ a: 'foto', t: tok, d: f.d }); if (g !== gen) return;
+        const r = await api({ a: 'foto', t: tok, d: f.d }); if (g !== gen) return; mapa[f.pid] = r.id;
         const cam = x => { if (x && x.recibo === 'tmp:' + f.pid) x.recibo = r.id; };
-        S.regs.forEach(cam); cola.forEach(o => cam(o.r)); cola = cola.filter(o => o !== f); await guardaTodo();
+        S.regs.forEach(cam); cola.forEach(o => cam(o.r)); cam(F); cola = cola.filter(o => o !== f); await guardaTodo();
       }
       do {
-        const lote = cola.filter(o => o.op !== 'foto').slice(0, 100);
+        cola.forEach(o => { if (o.op === 'reg') o.r.recibo = real(o.r.recibo); });
+        const lote = cola.filter(o => o.op !== 'foto' && !o.mal).slice(0, 100);
         const r = await api({ a: 'sync', t: tok, ops: lote });
         if (g !== gen) return;
-        cola = cola.filter(o => !lote.includes(o));
-        cola.forEach(o => { const x = o.op === 'reg' && !r.conflictos.includes(o.r.id) && lote.some(l => l.op === 'reg' && l.r.id === o.r.id) && r.regs.find(y => y.id === o.r.id); if (x) o.r.rev = x.rev; });
+        const mal = (r.rechazos || []).map(x => { lote[x.i].mal = x.campo; return lote[x.i]; });
+        cola = cola.filter(o => !lote.includes(o) || mal.includes(o));
+        cola.forEach(o => { const x = o.op === 'reg' && !r.conflictos.includes(o.r.id) && !o.mal && lote.some(l => l.op === 'reg' && !l.mal && l.r.id === o.r.id) && r.regs.find(y => y.id === o.r.id); if (x) o.r.rev = x.rev; });
         S = { regs: r.regs, svcs: r.svcs, aj: r.aj, ts: Date.now() };
         cola.forEach(aplica); await guardaTodo();
+        if (mal.length) choque = true, aviso('La hoja no aceptó el dato "' + mal[0].mal + '". Corrígelo en Más > Cambios por corregir.');
         if (r.conflictos.length) choque = true, aviso('Un registro cambió antes en otro equipo. Se mantuvo esa versión: revísalo.');
-      } while (cola.some(o => o.op !== 'foto') && !cola.some(o => o.op === 'foto'));
+      } while (cola.some(o => o.op !== 'foto' && !o.mal) && !cola.some(o => o.op === 'foto'));
       estadoRed = ''; bien = true; if (ruido && !choque) aviso('Datos actualizados.');
     } catch (e) {
       if (g !== gen) return;
       estadoRed = e.message === 'red' ? 'Sin conexión' : e.message === 'sesion' ? 'Falta ingresar' : 'Sin actualizar';
       if (e.message === 'sesion') { tok = null; await quita('token'); }
       if (ruido || !['red', 'sesion', 'ocupado'].includes(e.message)) aviso(decir(e));
-    } finally { if (g === gen) { sinc = false; if (dk) pinta(); if (bien && cola.length) setTimeout(sincroniza, 50); } }
+    } finally { if (g === gen) { sinc = false; if (dk) pinta(); if (bien && cola.some(o => !o.mal)) setTimeout(sincroniza, 50); } }
   }
   function aplica(o) {
     if (o.op === 'reg') { const i = S.regs.findIndex(r => r.id === o.r.id); if (i < 0) S.regs.push({ ...o.r }); else S.regs[i] = { ...o.r }; }
@@ -110,7 +115,7 @@
   async function encola(...ops) {
     for (const o of ops) {
       if (o.op === 'reg') { // si el mismo registro ya espera, se reemplaza y conserva su versión base
-        const p = !sinc && cola.find(x => x.op === 'reg' && x.r.id === o.r.id); if (p) { p.r = { ...o.r, rev: p.r.rev }; aplica(p); continue; }
+        const p = !sinc && cola.find(x => x.op === 'reg' && x.r.id === o.r.id); if (p) { delete p.mal; p.r = { ...o.r, rev: p.r.rev }; aplica(p); continue; }
       }
       cola.push(o); aplica(o);
     }
@@ -197,7 +202,7 @@
         const w = meta.wClave; let r = null;
         if (w) try { r = new Uint8Array(await des(kp, w)); } catch (x) { }
         if (!r) { if (w) { await quita('estado'); await quita('cola'); await quita('borrador'); } r = crypto.getRandomValues(new Uint8Array(32)); delete meta.wPin; }
-        raw = r; dk = await aes(raw); S = await abre('estado') || { regs: [], svcs: [], aj: {}, ts: 0 }; cola = await abre('cola') || [];
+        raw = r; dk = await aes(raw); S = await abre('estado') || { regs: [], svcs: [], aj: {}, ts: 0 }; cola = await abre('cola') || []; mapa = await abre('mapa') || {};
       }
       meta.wClave = await cif(kp, raw); tok = t; reto = null; await guarda('token', tok);
       if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
@@ -222,7 +227,7 @@
   }
   async function entrar(r) {
     raw = r; dk = await aes(raw);
-    S = await abre('estado') || { regs: [], svcs: [], aj: {}, ts: 0 }; cola = await abre('cola') || []; tok = await abre('token'); F = await abre('borrador');
+    S = await abre('estado') || { regs: [], svcs: [], aj: {}, ts: 0 }; cola = await abre('cola') || []; mapa = await abre('mapa') || {}; tok = await abre('token'); F = await abre('borrador');
     tab = 'panel'; pinta(); if (F) formulario(); sincroniza();
   }
   function pPin() {
@@ -247,18 +252,18 @@
     const e = err(), b = h('button', { class: 'b o', onclick: () => ocupa(b, e, async () => {
       const k = await aes(await hk(await pbk(i.value, meta.salt, meta.iter), 'local')); let r;
       try { r = new Uint8Array(await des(k, meta.wClave)); } catch (x) { throw falla('La clave no es correcta. Si la cambiaste en tu hoja, usa "Ingresar de nuevo".'); }
-      raw = r; dk = await aes(raw); S = await abre('estado') || { regs: [], svcs: [], aj: {}, ts: 0 }; cola = await abre('cola') || []; tok = await abre('token'); pCrearPin();
+      raw = r; dk = await aes(raw); S = await abre('estado') || { regs: [], svcs: [], aj: {}, ts: 0 }; cola = await abre('cola') || []; mapa = await abre('mapa') || {}; tok = await abre('token'); pCrearPin();
     }) }, 'Continuar');
     enter(i, b);
     entrada(h('h1', null, 'Ingresa con tu clave'), h('p', { class: 'm' }, 'Tus datos siguen guardados. Después crearás un PIN nuevo.'), l, e, b,
       h('button', { class: 'b l', onclick: pIngreso }, 'Ingresar de nuevo'), meta.wPin && h('button', { class: 'b l', onclick: pPin }, 'Volver'));
   }
-  function bloquea() { gen++; sinc = false; estadoRed = ''; raw = dk = tok = S = null; cola = []; F = null; cierraHoja(true); app.replaceChildren(); inicia(); }
+  function bloquea() { gen++; sinc = false; estadoRed = ''; raw = dk = tok = S = null; cola = []; mapa = {}; F = null; cierraHoja(true); app.replaceChildren(); inicia(); }
   function inicia() { if (!meta) pConfigurar(); else if (meta.wPin) pPin(); else if (meta.wClave) pClaveLocal(); else pIngreso(); }
 
   /* ---------- App ---------- */
   function pintaRed() { const e = $('#red'); if (e) e.textContent = red(); }
-  const red = () => estadoRed || (cola.length ? cola.length + ' por enviar' : S.ts ? 'Al día ' + new Date(S.ts).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }) : '');
+  const red = () => estadoRed || (cola.some(o => o.mal) ? cola.filter(o => o.mal).length + ' por corregir' : cola.length ? cola.length + ' por enviar' : S.ts ? 'Al día ' + new Date(S.ts).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' }) : '');
   function pinta() {
     if (!dk || !S || !meta.wPin) return;
     const T = { panel: ['Panel', vPanel], historial: ['Historial', vHistorial], proximos: ['Próximos servicios', vProximos], mas: ['Más', vMas] }[tab], y = scrollY;
@@ -280,7 +285,7 @@
     const tot = A.reduce((s, r) => s + suma(r), 0), an = hoy().slice(0, 4), k = kmHoy(), P = proximos(), ven = P.filter(x => x.e === 'Vencido').length, por = P.filter(x => x.e === 'Próximo').length;
     const kp = (t, v, m) => h('div', { class: 't' }, h('span', { class: 'm' }, t), h('b', null, v), h('span', { class: 'm' }, m));
     return [h('div', { class: 'kpi' }, kp('Gasto total', din(tot), A.length + ' registros'), kp('Gasto en ' + an, din(A.filter(r => r.fecha.startsWith(an)).reduce((s, r) => s + suma(r), 0)), ' '),
-      kp('Kilometraje', ent(k.km) + ' km', k.est ? 'Estimado; último ' + ent(k.ult) : 'Último registrado'), kp('Gasto por km', k.km ? din(tot / k.km) : '–', 'Total ÷ km')),
+      h('button', { class: 't', onclick: odometro }, h('span', { class: 'm' }, 'Kilometraje'), h('b', null, ent(k.km) + ' km'), h('span', { class: 'm' }, k.est ? 'Estimado; último ' + ent(k.ult) : 'Al ' + fec(k.f)), h('span', { class: 'ac' }, '✏️ Actualizar')), kp('Gasto por km', k.km ? din(tot / k.km) : '–', 'Total ÷ km')),
       h('h2', null, `Lo más urgente: ${ven} vencidos, ${por} por vencer`), h('div', { class: 't' }, P.slice(0, 5).map(filaProx)),
       h('h2', null, 'Gasto por año'), h('div', { class: 't' }, barras(agrupa(A, r => r.fecha.slice(0, 4)).sort((a, b) => a[0].localeCompare(b[0])))),
       h('h2', null, 'Gasto por categoría'), h('div', { class: 't' }, barras(agrupa(A, r => svc(r.servicio).categoria).sort((a, b) => b[1] - a[1]))),
@@ -301,8 +306,10 @@
       h('div', { class: 't' }, proximos().map(filaProx)), h('button', { class: 'b l', onclick: () => editaSvc(null) }, 'Agregar un servicio'), h('p', { class: 'm' }, 'Toca un servicio para ver la frecuencia recomendada o cambiar tu intervalo.')];
   }
   function vMas() {
-    const pap = orden(S.regs.filter(r => r.estado === 'borrado')), pen = cola.length;
-    return [h('h2', null, 'Datos'), h('div', { class: 't' }, h('button', { class: 'b l', onclick: datosAuto }, 'Datos del auto y avisos'), h('button', { class: 'b l', onclick: aExcelTodo }, 'Descargar todo en Excel'), botonImportar(),
+    const pap = orden(S.regs.filter(r => r.estado === 'borrado')), pen = cola.length, mal = cola.filter(o => o.mal);
+    return [mal.length > 0 && [h('h2', null, 'Cambios por corregir'), h('div', { class: 't' }, mal.map(o => h('div', { class: 'fila' }, h('span', { class: 'cu' }, h('b', null, o.op === 'reg' ? o.r.servicio + ' · ' + fec(o.r.fecha) : o.op === 'svc' ? o.s.servicio : 'Ajuste'), h('br'), h('span', { class: 'm' }, 'Revisa: ' + o.mal)),
+        o.op === 'reg' && h('button', { class: 'b l', onclick: () => editar(o.r) }, 'Corregir'), h('button', { class: 'b x', onclick: () => { if (confirm('Se descartará solo este cambio. ¿Continuar?')) { cola = cola.filter(z => z !== o); guardaTodo().then(() => sincroniza(true)); } } }, 'Descartar'))))],
+      h('h2', null, 'Datos'), h('div', { class: 't' }, h('button', { class: 'b l', onclick: datosAuto }, 'Datos del auto y avisos'), h('button', { class: 'b l', onclick: aExcelTodo }, 'Descargar todo en Excel'), botonImportar(),
       h('button', { class: 'b l', onclick: () => hoja('Papelera', pap.length ? pap.map(r => h('div', { class: 'fila' }, h('span', { class: 'cu' }, h('b', null, r.servicio), h('br'), h('span', { class: 'm' }, fec(r.fecha) + ' · ' + din(suma(r)))), h('button', { class: 'b l', onclick: async () => { await encola({ op: 'reg', r: { ...r, estado: 'activo' } }); cierraHoja(); aviso('Registro recuperado.'); } }, 'Recuperar'))) : h('p', null, 'No hay registros borrados.')) }, 'Papelera (' + pap.length + ')')),
       h('h2', null, 'Seguridad'), h('div', { class: 't' }, h('button', { class: 'b l', onclick: bloquea }, 'Bloquear ahora'), h('button', { class: 'b l', onclick: () => pCrearPin(true) }, 'Cambiar PIN'),
         pen > 0 && h('button', { class: 'b x', onclick: () => { if (confirm('Se perderán ' + pen + ' cambios que aún no llegan a tu hoja. ¿Descartarlos?')) { cola = []; guardaTodo().then(() => sincroniza(true)); } } }, 'Descartar ' + pen + ' cambios sin enviar'),
@@ -360,15 +367,17 @@
     if (!/^\d{4}-\d{2}-\d{2}$/.test(o.fecha)) throw falla('Elige la fecha.');
     if (o.fecha > hoy()) throw falla('La fecha no puede ser futura.');
     if (Number.isNaN(km)) throw falla('El kilometraje debe ser un número.');
+    if (km > 2e6) throw falla('El kilometraje es demasiado alto. Revísalo.');
     const ls = o.lineas.map((l, i) => {
       const m = ['rep', 'mo', 'sd'].map(n => numero(l[n]));
       if (!l.servicio) throw falla('Elige el servicio ' + (o.lineas.length > 1 ? 'de la línea ' + (i + 1) : '') + '.');
       if (m.some(Number.isNaN)) throw falla('Revisa los montos: usa solo números, por ejemplo 120.50.');
+      if (m.some(v => v > 1e6)) throw falla('Hay un monto demasiado alto. Revísalo.');
       return { servicio: l.servicio, detalle: l.detalle.trim(), rep: m[0], mo: m[1], sd: m[2] };
     });
     if (!o.id && km === null && !confirm('No escribiste el kilometraje. ¿Guardar de todos modos?')) return;
     if (!o.id && km !== null && k.ult && km < k.ult && o.fecha >= k.f && !confirm(`El kilometraje es menor que el último registrado (${ent(k.ult)}). ¿Guardar de todos modos?`)) return;
-    const ops = []; let rec = o.recibo || '';
+    const ops = []; let rec = real(o.recibo || '');
     if (o.foto) { const pid = uid(); ops.push({ op: 'foto', pid, d: o.foto }); rec = 'tmp:' + pid; }
     const com = { fecha: o.fecha, km, taller: o.taller.trim(), doc: o.doc.trim(), notas: o.notas.trim(), recibo: rec, estado: 'activo' };
     if (o.id) { const a = S.regs.find(r => r.id === o.id); ops.push({ op: 'reg', r: { ...a, ...com, ...ls[0] } }); }
@@ -411,8 +420,20 @@
       s && h('details', null, h('summary', null, 'Ajuste manual'), h('p', { class: 'm' }, 'Úsalo si se hizo dentro de otro servicio o si el taller te dio un límite.'), h('div', { class: 'dos' }, c('uf', 'Última fecha', { type: 'date' }), c('uk', 'Último km', nu)), c('vk', 'Vence a los (km), según el taller', nu)), e, b);
   }
   function odometro() {
-    const o = { v: '' }, e = err(), b = h('button', { class: 'b o', onclick: () => ocupa(b, e, async () => { const n = numero(o.v), k = kmHoy(); if (!n) throw falla('Escribe el kilometraje.'); if (n < k.ult) throw falla('Es menor que el último registrado (' + ent(k.ult) + ').'); cierraHoja(true); await encola({ op: 'aj', k: 'odometro', v: String(n) }, { op: 'aj', k: 'odometro_fecha', v: hoy() }); aviso('Kilometraje actualizado.'); }) }, 'Guardar');
-    hoja('Mi kilometraje hoy', h('label', null, 'Kilometraje del tablero', h('input', { inputmode: 'numeric', autocomplete: 'off', oninput: x => { o.v = x.target.value; } })), e, b);
+    const k = kmHoy(), an = Number(S.aj.odometro) || 0, o = { v: '', f: hoy() }, e = err();
+    const b = h('button', { class: 'b o', onclick: () => ocupa(b, e, async () => {
+      const n = numero(o.v); if (!n || n > 2e6) throw falla('Escribe el kilometraje que marca tu tablero, por ejemplo 74500.');
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(o.f) || o.f > hoy()) throw falla('Elige una fecha que no sea futura.');
+      const r = act().filter(x => x.km > 0), a = Math.max(0, ...r.filter(x => x.fecha <= o.f).map(x => x.km));   // se compara con tus órdenes; un kilometraje anterior mal escrito sí se puede corregir
+      if (n < a) throw falla('Es menor que el de una orden ya registrada (' + ent(a) + ' km). Revisa el número o corrige esa orden en Historial.');
+      const d = r.filter(x => x.fecha > o.f).map(x => x.km); if (d.length && n > Math.min(...d)) throw falla('Es mayor que el de una orden posterior a esa fecha (' + ent(Math.min(...d)) + ' km).');
+      if (a && n - a > 30000 && !confirm(`Son ${ent(n - a)} km más que en tu última orden. ¿Es correcto?`)) return;
+      cierraHoja(true); await encola({ op: 'aj', k: 'odometro', v: String(Math.round(n)) }, { op: 'aj', k: 'odometro_fecha', v: o.f }); aviso('Kilometraje actualizado. Tus próximos servicios se recalcularon.');
+    }) }, 'Guardar kilometraje');
+    const i = h('input', { inputmode: 'numeric', autocomplete: 'off', placeholder: k.km ? 'Estimado hoy: ' + ent(k.km) : '', oninput: x => { o.v = x.target.value; } }); enter(i, b);
+    hoja('Actualizar kilometraje', h('p', { class: 'm' }, an && S.aj.odometro_fecha ? `Último que anotaste: ${ent(an)} km, el ${fec(S.aj.odometro_fecha)}.` : 'Escribe lo que marca tu tablero para que los avisos sean exactos.'),
+      h('label', null, 'Kilometraje del tablero', i), h('label', null, 'Fecha de lectura', h('input', { type: 'date', max: hoy(), value: o.f, oninput: x => { o.f = x.target.value; } })), e, b);
+    i.focus();
   }
   function datosAuto() {
     const C = [['auto', 'Auto'], ['placa', 'Placa'], ['anio', 'Año / modelo'], ['motor', 'Motor'], ['aviso_dias', 'Avisar cuántos días antes', 1], ['aviso_km', 'Avisar cuántos km antes', 1]], o = {}, e = err();
